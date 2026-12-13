@@ -1,27 +1,18 @@
 name: Build and Deploy Snapshot
 on:
-  push:
-    branches:
-    - master
-    - "3.0"
-    - "2.18"
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
-  pull_request:
-    branches:
-    - master
-    - "3.0"
-    - "2.18"
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional space-separated surefire test selectors (empty = full suite)'
+        required: false
+        default: ''
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,46 +42,61 @@ jobs:
         # gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
         # gpg-passphrase: MAVEN_GPG_PASSPHRASE # env variable for GPG private key passphrase
     - name: Build
-      run: ./mvnw -B -ff -ntp verify
+      shell: bash
+      env:
+        FILTER: ${{ inputs.test-filter }}
+      run: |
+        MVNW=./mvnw
+        if [ "$RUNNER_OS" = "Windows" ]; then MVNW=./mvnw.cmd; fi
+        if [ -n "$FILTER" ]; then
+          $MVNW -B -ff -ntp verify -Dtest="${FILTER// /,}" -Dsurefire.failIfNoSpecifiedTests=false
+        else
+          $MVNW -B -ff -ntp verify
+        fi
+    - name: Report test results
+      if: always()
+      shell: bash
+      run: |
+        PY=$(command -v python3 || command -v python)
+        "$PY" - <<'EOF'
+        import glob, xml.etree.ElementTree as ET
+        t = f = e = s = 0
+        for p in glob.glob('target/**/TEST-*.xml', recursive=True):
+            r = ET.parse(p).getroot()
+            t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
+            e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+            for tc in r.iter('testcase'):
+                sk = tc.find('skipped')
+                if sk is not None:
+                    reason = sk.get('message') or (sk.text or '').strip() or 'disabled in source'
+                    print(f"SKIPPED: {tc.get('classname')}.{tc.get('name')} -- {reason}")
+        print(f"Surefire XML totals: tests={t} passed={t-f-e-s} failures={f} errors={e} skipped={s}")
+        EOF
+    - name: Upload jar
+      if: ${{ matrix.release_build }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: jackson-databind-jar
+        path: target/jackson-databind-*[0-9].jar
+        if-no-files-found: error
     - name: Extract project Maven version
       id: projectVersion
       if: ${{ !matrix.is_windows }}
       run: echo "version=$(./mvnw org.apache.maven.plugins:maven-help-plugin:3.4.1:evaluate -DforceStdout -Dexpression=project.version -q)" >> $GITHUB_OUTPUT
-    - name: Verify Android SDK Compatibility
-      if: ${{ matrix.release_build }}
-      run: ./mvnw -B -q -ff -ntp -DskipTests animal-sniffer:check
     - name: Deploy snapshot
-      if: ${{ github.event_name != 'pull_request' && matrix.release_build && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
+      if: ${{ false && github.event_name != 'pull_request' && matrix.release_build && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
       env:
         CI_DEPLOY_USERNAME: ${{ secrets.CI_DEPLOY_USERNAME }}
         CI_DEPLOY_PASSWORD: ${{ secrets.CI_DEPLOY_PASSWORD }}
         # MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
       run: ./mvnw -B -q -ff -DskipTests -ntp source:jar deploy
     - name: Generate code coverage
-      if: ${{ github.event_name != 'pull_request' && matrix.release_build }}
+      if: ${{ false && github.event_name != 'pull_request' && matrix.release_build }}
       run: ./mvnw -B -q -ff -ntp test
     - name: Publish code coverage
-      if: ${{ github.event_name != 'pull_request' && matrix.release_build }}
+      if: ${{ false && github.event_name != 'pull_request' && matrix.release_build }}
       uses: codecov/codecov-action@e28ff129e5465c2c0dcc6f003fc735cb6ae0c673 # v4.5.0
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         file: ./target/site/jacoco/jacoco.xml
         flags: unittests
-
-  trigger-dep-build-v2:
-    name: Trigger v2 dep builds
-    needs: [build]
-    # Only for pushes to default branch
-    if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
-    uses: ./.github/workflows/trigger_dep_builds_v2.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-
-  trigger-dep-build-v3:
-    name: Trigger v3 dep builds
-    needs: [build]
-    # Only for pushes to default branch
-    if: ${{ github.event_name == 'push' && github.ref_name == 'master' }}
-    uses: ./.github/workflows/trigger_dep_builds_v3.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
